@@ -135,7 +135,7 @@ Deno.test("utilitaires", () => {
 });
 
 import { idempotencyKey, verifyAfriPaySignature } from "../supabase/functions/_shared/afripay.ts";
-import { afripayScreen, intlCountriesScreen } from "../supabase/functions/_shared/ui.ts";
+import { afripayScreen, countryScreen } from "../supabase/functions/_shared/ui.ts";
 
 async function afriSign(secret: string, t: string, body: string) {
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
@@ -162,7 +162,8 @@ Deno.test("clé d'idempotence AfriPay : caractères autorisés, 8 à 100", () =>
 
 Deno.test("écrans AfriPay : pays et lien de paiement, callback_data ≤ 64 octets", () => {
   const id = "afri_pay_8Kd2mQx7Lp0aZr4tYc1B";
-  const s = intlCountriesScreen(id);
+  const s = countryScreen("Commande CMD-1 — Test", 2500, id);
+  assertEquals(s.keyboard[0][0].callback_data, `pay:${id}`);
   for (const row of s.keyboard) for (const b of row) if (b.callback_data) assert(new TextEncoder().encode(b.callback_data).length <= 64);
   const p = afripayScreen("Commande CMD-1 — Test", { id, status: "PENDING", amount: 2500, currency: "XOF", checkout_url: "https://afrishopp.online/checkout/x" }, { name: "Côte d'Ivoire", flag: "🇨🇮", currency: "XOF" });
   assertStringIncludes(p.text, "2 500 F");

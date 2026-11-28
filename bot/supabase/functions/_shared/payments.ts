@@ -37,9 +37,9 @@ async function cancelPendingPayments(telegramId: number) {
   }
 }
 
-async function createFlashPayPayment(kind: "order" | "topup", telegramId: number, amount: number, reference: string, description: string, orderId: string | null) {
+async function createFlashPayPayment(kind: "order" | "topup", telegramId: number, amount: number, reference: string, description: string, orderId: string | null, closeOthers = true) {
   if (amount < FLASHPAY_MIN || amount > FLASHPAY_MAX) throw new UserError(`Montant hors limites (${fcfa(FLASHPAY_MIN)} – ${fcfa(FLASHPAY_MAX)}).`);
-  await cancelPendingPayments(telegramId);
+  if (closeOthers) await cancelPendingPayments(telegramId);
   const botUser = await botUsername().catch(() => null);
   let payment: FlashPayPayment;
   try {
@@ -256,12 +256,45 @@ export async function switchToAfriPay(telegramId: number, paymentId: string, cou
   return { payment, title, country };
 }
 
+/** Résumé d'un paiement en attente de l'utilisateur, pour l'écran de choix du pays. */
+export async function pendingPaymentSummary(telegramId: number, paymentId: string) {
+  const { data: p } = await db().from("payments").select("id, telegram_id, status, amount, order_id").eq("id", paymentId).maybeSingle();
+  if (!p || p.telegram_id !== telegramId) throw new UserError("Paiement introuvable.");
+  if (p.status !== "pending") throw new UserError(p.status === "paid" ? "✅ Ce paiement est déjà reçu." : "Ce paiement a expiré ou a été annulé. Recommencez depuis la boutique.");
+  let title = "Recharge de solde";
+  if (p.order_id) {
+    const { data: o } = await db().from("orders").select("ref, product_name").eq("id", p.order_id).maybeSingle();
+    if (o) title = `Commande ${o.ref} — ${o.product_name}`;
+  }
+  return { id: p.id as string, amount: Number(p.amount), title };
+}
+
+/** Revient d'un paiement AfriPay au paiement Burkina (FlashPay). Le lien AfriPay n'est fermé qu'une fois le paiement FlashPay créé. */
+async function switchToFlashPay(telegramId: number, paymentId: string) {
+  const { data: p } = await db().from("payments").select("*").eq("id", paymentId).maybeSingle();
+  if (!p || p.telegram_id !== telegramId) throw new UserError("Paiement introuvable.");
+  if (p.status !== "pending") throw new UserError(p.status === "paid" ? "✅ Ce paiement est déjà reçu." : "Ce paiement a expiré ou a été annulé. Recommencez depuis la boutique.");
+  const stamp = Date.now().toString(36).toUpperCase();
+  let title = "Recharge de solde", reference = `RECH-${telegramId}-${stamp}`;
+  if (p.order_id) {
+    const { data: o } = await db().from("orders").select("ref, product_name, status").eq("id", p.order_id).maybeSingle();
+    if (!o || o.status !== "pending") throw new UserError("Cette commande n'est plus en attente de paiement.");
+    title = `Commande ${o.ref} — ${o.product_name}`; reference = `${o.ref}-${stamp}`;
+  }
+  const payment = await createFlashPayPayment(p.kind, telegramId, p.amount, reference, title.slice(0, 120), p.order_id, false);
+  if (await closePayment(paymentId)) {
+    await closePayment(payment.id).catch(() => false);
+    throw new UserError("✅ Ce paiement est déjà reçu.");
+  }
+  return { payment, title };
+}
+
 /** Relit chez FlashPay un paiement en attente appartenant à l'utilisateur, avec son titre d'affichage. */
 export async function loadPendingPayment(telegramId: number, paymentId: string): Promise<{ payment: FlashPayPayment; title: string }> {
   const { data: p } = await db().from("payments").select("id, telegram_id, status, kind, order_id, provider").eq("id", paymentId).maybeSingle();
   if (!p || p.telegram_id !== telegramId) throw new UserError("Paiement introuvable.");
   if (p.status !== "pending") throw new UserError(p.status === "paid" ? "Ce paiement est déjà reçu." : "Ce paiement a expiré ou a été annulé. Recommencez depuis la boutique.");
-  if (p.provider === "afripay") throw new UserError("Ce paiement se fait sur la page de paiement internationale : touchez « Payer maintenant ».");
+  if (p.provider === "afripay") return switchToFlashPay(telegramId, paymentId);
   let payment: FlashPayPayment;
   try { payment = await flashpay.get(paymentId); } catch { throw new UserError("Paiement momentanément indisponible. Réessayez dans un instant."); }
   if (payment.status === "paid") { await processPaidPayment(payment); throw new UserError("✅ Ce paiement est déjà reçu."); }

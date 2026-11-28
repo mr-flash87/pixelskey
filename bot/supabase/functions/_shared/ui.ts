@@ -120,21 +120,22 @@ export function paymentScreen(title: string, payment: FlashPayPayment) {
     "⏱️ Ce paiement expire dans <b>15 minutes</b>.",
   ];
   const keyboard: Keyboard = (payment.operators ?? []).map((op) => [{ text: `${OP_EMOJI[op.code] ?? "📱"} ${op.name}`, callback_data: `op:${payment.id}:${op.code}` }]);
-  if (afripayEnabled()) keyboard.push([{ text: "🌍 Je paie depuis un autre pays", callback_data: `intl:${payment.id}` }]);
+  if (afripayEnabled()) keyboard.push([{ text: "🌍 Changer de pays", callback_data: `intl:${payment.id}` }]);
   keyboard.push(...paymentFooter(payment.id));
   return { text: lines.join("\n"), keyboard };
 }
 
-/** Paiement international (AfriPay) : choix du pays du compte Mobile Money. */
-export function intlCountriesScreen(paymentId: string) {
-  const keyboard: Keyboard = [];
+/** Étape 0 : choix du pays du compte Mobile Money. Burkina → Orange/Moov/Wave (FlashPay), autres pays → AfriPay. */
+export function countryScreen(title: string, amount: number, paymentId: string) {
+  const keyboard: Keyboard = [[{ text: "🇧🇫 Burkina Faso", callback_data: `pay:${paymentId}` }]];
   for (let i = 0; i < AFRIPAY_COUNTRIES.length; i += 2) {
     keyboard.push(AFRIPAY_COUNTRIES.slice(i, i + 2).map((c) => ({ text: `${c.flag} ${c.name}`, callback_data: `intlc:${paymentId}:${c.code}` })));
   }
   keyboard.push(...paymentFooter(paymentId));
   return {
-    text: `🌍 <b>PAIEMENT DEPUIS UN AUTRE PAYS</b>\n${LINE}\nChoisissez le <b>pays de votre compte Mobile Money</b> 👇\n\n`
-      + "Orange Money, MTN, Moov, Wave, Free… selon le pays.\n<i>Au Burkina, utilisez Orange Money, Moov Money ou Wave sur l'écran précédent.</i>",
+    text: ["💳 <b>PAIEMENT</b>", LINE, `🧾 ${esc(title)}`, `💵 Montant : <b>${fcfa(amount)}</b>`, LINE,
+      "🌍 Choisissez le <b>pays de votre compte Mobile Money</b> 👇", "",
+      "Les moyens de paiement de ce pays s'afficheront ensuite."].join("\n"),
     keyboard,
   };
 }
@@ -290,7 +291,7 @@ export const helpText = () => [
   "❓ <b>COMMENT ÇA MARCHE ?</b>",
   LINE,
   "1️⃣ Ouvrez la 🛍️ <b>Boutique</b> et choisissez une offre",
-  "2️⃣ Touchez <b>Acheter</b>, choisissez Orange Money, Moov Money ou Wave",
+  "2️⃣ Touchez <b>Acheter</b>, choisissez votre <b>pays</b> puis votre moyen de paiement",
   "3️⃣ Indiquez le numéro qui paie, puis suivez les instructions",
   "4️⃣ Vos accès arrivent <b>automatiquement</b> ici, en quelques minutes",
   "",

@@ -2,8 +2,9 @@
 import { db, setting, type BotUser, type Order, type Product } from "./db.ts";
 import { adminIds, optionalEnv } from "./env.ts";
 import { displayedStock } from "./catalog.ts";
-import { cancelPayment, checkoutWithBalance, checkoutWithFlashPay, createTopup, findOperator, loadPendingPayment, refreshPayment, submitPayer, switchToAfriPay, UserError } from "./payments.ts";
+import { cancelPayment, checkoutWithBalance, checkoutWithFlashPay, createTopup, findOperator, loadPendingPayment, pendingPaymentSummary, refreshPayment, submitPayer, switchToAfriPay, UserError } from "./payments.ts";
 import { normalizePayerPhone } from "./flashpay.ts";
+import { afripayEnabled } from "./afripay.ts";
 import { botUsername, esc, tg, type TgUpdate, type TgUser } from "./telegram.ts";
 import * as ui from "./ui.ts";
 import { handleAdminCommand } from "./admin.ts";
@@ -103,7 +104,7 @@ async function referralScreen(user: BotUser): Promise<Screen> {
 }
 
 async function sendPayment(chatId: number, messageId: number | undefined, title: string, payment: Awaited<ReturnType<typeof createTopup>>) {
-  const s = ui.paymentScreen(title, payment);
+  const s = afripayEnabled() ? ui.countryScreen(title, payment.amount, payment.id) : ui.paymentScreen(title, payment);
   await tg.edit(chatId, messageId, s.text, s.keyboard);
 }
 
@@ -170,11 +171,9 @@ async function handleCallback(update: NonNullable<TgUpdate["callback_query"]>, u
         break;
       }
       case "intl": {
-        const { data: p } = await db().from("payments").select("status, telegram_id").eq("id", a).maybeSingle();
-        if (!p || p.telegram_id !== user.telegram_id) throw new UserError("Paiement introuvable.");
-        if (p.status !== "pending") throw new UserError(p.status === "paid" ? "✅ Ce paiement est déjà reçu." : "Ce paiement a expiré ou a été annulé. Recommencez depuis la boutique.");
+        const p = await pendingPaymentSummary(user.telegram_id, a);
         await setState(user.telegram_id, null);
-        await show(ui.intlCountriesScreen(a));
+        await show(ui.countryScreen(p.title, p.amount, p.id));
         break;
       }
       case "intlc": {
