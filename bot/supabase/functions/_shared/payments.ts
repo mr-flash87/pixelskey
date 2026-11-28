@@ -2,6 +2,7 @@
 import { db, setting, type Order, type Product } from "./db.ts";
 import { env, optionalEnv } from "./env.ts";
 import { flashpay, FLASHPAY_MAX, FLASHPAY_MIN, type FlashPayOperator, type FlashPayPayment } from "./flashpay.ts";
+import { afripay, afripayCountry, type AfriPayPayment } from "./afripay.ts";
 import { adapterFor } from "./suppliers/registry.ts";
 import { deliverOrder } from "./fulfillment.ts";
 import { notifyAdmins } from "./notify.ts";
@@ -28,6 +29,7 @@ export async function assertSellable(product: Product, quantity: number) {
 
 /** Annule les paiements FlashPay encore en attente de l'utilisateur (FlashPay interdit deux paiements en attente du même montant). */
 async function cancelPendingPayments(telegramId: number) {
+  // (FlashPay et AfriPay : cancelPayment ferme chacun selon son fournisseur.)
   const { data } = await db().from("payments").select("id").eq("telegram_id", telegramId).eq("status", "pending");
   for (const p of data ?? []) {
     // Lu ou annulé chez FlashPay : un paiement finalement payé est traité, jamais perdu.
@@ -134,13 +136,23 @@ async function afterOrderPaid(order: Order) {
  */
 export async function processPaidPayment(remote: FlashPayPayment) {
   if (remote.status !== "paid") return { confirmed: false };
-  const { data: local } = await db().from("payments").select("amount").eq("id", remote.id).maybeSingle();
+  return confirmAndDeliver(remote.id, Number(remote.amount), "FlashPay");
+}
+
+/** Même traitement pour un paiement AfriPay relu via GET /payments/{id} (SUCCESS = final, confirmé par l'opérateur). */
+export async function processAfriPayPayment(remote: AfriPayPayment) {
+  if (remote.status !== "SUCCESS") return { confirmed: false };
+  return confirmAndDeliver(remote.id, Number(remote.amount), "AfriPay");
+}
+
+async function confirmAndDeliver(paymentId: string, remoteAmount: number, provider: string) {
+  const { data: local } = await db().from("payments").select("amount").eq("id", paymentId).maybeSingle();
   if (!local) return { confirmed: false };
-  if (Number(remote.amount) !== Number(local.amount)) {
-    await notifyAdmins(`🚨 Paiement ${esc(remote.id)} : montant FlashPay ${remote.amount} différent du montant attendu ${local.amount}. Rien n'a été livré.`);
+  if (remoteAmount !== Number(local.amount)) {
+    await notifyAdmins(`🚨 Paiement ${esc(paymentId)} : montant ${provider} ${remoteAmount} différent du montant attendu ${local.amount}. Rien n'a été livré.`);
     return { confirmed: false };
   }
-  const { data: rows, error } = await db().rpc("confirm_payment", { _payment_id: remote.id, _amount: local.amount });
+  const { data: rows, error } = await db().rpc("confirm_payment", { _payment_id: paymentId, _amount: local.amount });
   if (error) throw new Error("Confirmation du paiement impossible");
   const row = (rows ?? [])[0] as { kind: string; order_id: string | null; telegram_id: number; amount: number } | undefined;
   if (!row) return { confirmed: true, already: true };
@@ -160,9 +172,18 @@ export async function processPaidPayment(remote: FlashPayPayment) {
 
 /** Bouton « J'ai payé » : relit le paiement chez FlashPay. */
 export async function refreshPayment(telegramId: number, paymentId: string) {
-  const { data: p } = await db().from("payments").select("id, status, telegram_id").eq("id", paymentId).maybeSingle();
+  const { data: p } = await db().from("payments").select("id, status, telegram_id, provider").eq("id", paymentId).maybeSingle();
   if (!p || p.telegram_id !== telegramId) throw new UserError("Paiement introuvable.");
   if (p.status === "paid") return "paid" as const;
+  if (p.provider === "afripay") {
+    const remote = await afripay.get(paymentId);
+    if (remote.status === "SUCCESS") { await processAfriPayPayment(remote); return "paid" as const; }
+    if (["FAILED", "CANCELLED", "REVERSED"].includes(remote.status)) {
+      await db().from("payments").update({ status: "cancelled" }).eq("id", paymentId).eq("status", "pending");
+      return "cancelled" as const;
+    }
+    return p.status === "pending" ? "pending" as const : "cancelled" as const;
+  }
   const remote = await flashpay.get(paymentId);
   if (remote.status === "paid") { await processPaidPayment(remote); return "paid" as const; }
   if (remote.status !== "pending") await db().from("payments").update({ status: remote.status }).eq("id", paymentId).eq("status", "pending");
@@ -172,17 +193,71 @@ export async function refreshPayment(telegramId: number, paymentId: string) {
 export async function cancelPayment(telegramId: number, paymentId: string) {
   const { data: p } = await db().from("payments").select("id, telegram_id, status, order_id").eq("id", paymentId).maybeSingle();
   if (!p || p.telegram_id !== telegramId || p.status !== "pending") return;
-  const remote = await flashpay.cancel(paymentId).catch(() => flashpay.get(paymentId));
-  if (remote.status === "paid") { await processPaidPayment(remote); return; }
-  await db().from("payments").update({ status: "cancelled" }).eq("id", paymentId).eq("status", "pending");
+  if (await closePayment(paymentId)) return;
   if (p.order_id) await db().from("orders").update({ status: "cancelled" }).eq("id", p.order_id).eq("status", "pending");
+}
+
+/**
+ * Ferme un paiement en attente sans toucher à la commande. Retourne true s'il s'avère déjà payé (alors traité).
+ * AfriPay n'a pas d'annulation par API : le lien expire seul ; s'il est payé plus tard, le webhook le confirme quand même.
+ */
+async function closePayment(paymentId: string): Promise<boolean> {
+  const { data: p } = await db().from("payments").select("provider").eq("id", paymentId).maybeSingle();
+  if (p?.provider === "afripay") {
+    const remote = await afripay.get(paymentId).catch(() => null);
+    if (remote?.status === "SUCCESS") { await processAfriPayPayment(remote); return true; }
+  } else {
+    const remote = await flashpay.cancel(paymentId).catch(() => flashpay.get(paymentId));
+    if (remote.status === "paid") { await processPaidPayment(remote); return true; }
+  }
+  await db().from("payments").update({ status: "cancelled" }).eq("id", paymentId).eq("status", "pending");
+  return false;
+}
+
+/** Bascule un paiement en attente (commande ou recharge) vers AfriPay pour un pays donné. La commande est conservée. */
+export async function switchToAfriPay(telegramId: number, paymentId: string, countryCode: string) {
+  const country = afripayCountry(countryCode);
+  if (!country) throw new UserError("Pays non disponible.");
+  const { data: p } = await db().from("payments").select("*").eq("id", paymentId).maybeSingle();
+  if (!p || p.telegram_id !== telegramId) throw new UserError("Paiement introuvable.");
+  if (p.status !== "pending") throw new UserError(p.status === "paid" ? "✅ Ce paiement est déjà reçu." : "Ce paiement a expiré ou a été annulé. Recommencez depuis la boutique.");
+  if (await closePayment(paymentId)) throw new UserError("✅ Ce paiement est déjà reçu.");
+
+  let title = "Recharge de solde", reference = `RECH-${telegramId}-${Date.now().toString(36).toUpperCase()}`;
+  if (p.order_id) {
+    const { data: o } = await db().from("orders").select("ref, product_name, status").eq("id", p.order_id).maybeSingle();
+    if (!o || o.status !== "pending") throw new UserError("Cette commande n'est plus en attente de paiement.");
+    title = `Commande ${o.ref} — ${o.product_name}`; reference = o.ref;
+  }
+  const botUser = await botUsername().catch(() => null);
+  let payment: AfriPayPayment;
+  try {
+    payment = await afripay.create({
+      amount: p.amount, currency: country.currency, country: country.code, merchant_reference: reference, description: title.slice(0, 120),
+      ...(botUser ? { return_url: `https://t.me/${botUser}` } : {}),
+      metadata: { kind: p.kind, telegram_id: telegramId, ...(p.order_id ? { order_id: p.order_id } : {}) },
+    }, `dp-${paymentId}-${country.code}`);
+  } catch (e) {
+    console.error("afripay create failed", e instanceof Error ? e.message : e);
+    const code = (e as { code?: string }).code ?? "";
+    throw new UserError(code.startsWith("AMOUNT_") ? "Montant non accepté pour ce pays. Choisissez un autre pays ou un autre moyen de paiement."
+      : "Le paiement pour ce pays est momentanément indisponible. Réessayez dans quelques minutes.");
+  }
+  if (Number(payment.amount) !== p.amount || !payment.checkout_url?.startsWith("https://")) throw new UserError("Réponse de paiement invalide. Réessayez.");
+  const { error } = await db().from("payments").upsert({
+    id: payment.id, provider: "afripay", kind: p.kind, order_id: p.order_id, telegram_id: telegramId, amount: p.amount,
+    status: "pending", checkout_url: payment.checkout_url, expires_at: payment.checkout_expires_at ?? null,
+  }, { onConflict: "id", ignoreDuplicates: true });
+  if (error) throw new UserError("Enregistrement du paiement impossible. Réessayez.");
+  return { payment, title, country };
 }
 
 /** Relit chez FlashPay un paiement en attente appartenant à l'utilisateur, avec son titre d'affichage. */
 export async function loadPendingPayment(telegramId: number, paymentId: string): Promise<{ payment: FlashPayPayment; title: string }> {
-  const { data: p } = await db().from("payments").select("id, telegram_id, status, kind, order_id").eq("id", paymentId).maybeSingle();
+  const { data: p } = await db().from("payments").select("id, telegram_id, status, kind, order_id, provider").eq("id", paymentId).maybeSingle();
   if (!p || p.telegram_id !== telegramId) throw new UserError("Paiement introuvable.");
   if (p.status !== "pending") throw new UserError(p.status === "paid" ? "Ce paiement est déjà reçu." : "Ce paiement a expiré ou a été annulé. Recommencez depuis la boutique.");
+  if (p.provider === "afripay") throw new UserError("Ce paiement se fait sur la page de paiement internationale : touchez « Payer maintenant ».");
   let payment: FlashPayPayment;
   try { payment = await flashpay.get(paymentId); } catch { throw new UserError("Paiement momentanément indisponible. Réessayez dans un instant."); }
   if (payment.status === "paid") { await processPaidPayment(payment); throw new UserError("✅ Ce paiement est déjà reçu."); }

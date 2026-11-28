@@ -5,7 +5,8 @@
 import { db, setting } from "../_shared/db.ts";
 import { env, optionalEnv, safeEqual } from "../_shared/env.ts";
 import { flashpay } from "../_shared/flashpay.ts";
-import { processPaidPayment } from "../_shared/payments.ts";
+import { afripay, afripayEnabled } from "../_shared/afripay.ts";
+import { processAfriPayPayment, processPaidPayment } from "../_shared/payments.ts";
 import { deliverOrder } from "../_shared/fulfillment.ts";
 import { syncCatalogs } from "../_shared/catalog.ts";
 import { notifyAdmins } from "../_shared/notify.ts";
@@ -19,7 +20,7 @@ async function tick() {
   const report = { payments_checked: 0, payments_paid: 0, delivered_retry: 0, supplier_polled: 0, stale: 0, announced: 0 };
 
   // 1) Paiements en attente : un webhook perdu ne doit jamais faire perdre une vente.
-  const { data: pending } = await db().from("payments").select("id").eq("status", "pending").gte("created_at", ago(180)).lte("created_at", ago(1)).limit(50);
+  const { data: pending } = await db().from("payments").select("id, provider").eq("status", "pending").eq("provider", "flashpay").gte("created_at", ago(180)).lte("created_at", ago(1)).limit(50);
   for (const p of pending ?? []) {
     report.payments_checked++;
     try {
@@ -30,6 +31,20 @@ async function tick() {
         if (row?.order_id) await db().from("orders").update({ status: remote.status === "expired" ? "expired" : "cancelled" }).eq("id", row.order_id).eq("status", "pending");
       }
     } catch (e) { console.error("payment check failed", p.id, e instanceof Error ? e.message : e); }
+  }
+  // AfriPay : pas d'annulation par API, un lien fermé côté bot peut encore être payé → on relit aussi les « cancelled » récents.
+  if (afripayEnabled()) {
+    const { data: afri } = await db().from("payments").select("id, status").eq("provider", "afripay").in("status", ["pending", "cancelled"]).gte("created_at", ago(180)).lte("created_at", ago(1)).limit(50);
+    for (const p of afri ?? []) {
+      report.payments_checked++;
+      try {
+        const remote = await afripay.get(p.id);
+        if (remote.status === "SUCCESS") { if ((await processAfriPayPayment(remote)).confirmed) report.payments_paid++; }
+        else if (p.status === "pending" && ["FAILED", "CANCELLED", "REVERSED"].includes(remote.status)) {
+          await db().from("payments").update({ status: "cancelled" }).eq("id", p.id).eq("status", "pending");
+        }
+      } catch (e) { console.error("afripay check failed", p.id, e instanceof Error ? e.message : e); }
+    }
   }
   await db().from("payments").update({ status: "expired" }).eq("status", "pending").lt("created_at", ago(24 * 60));
 
@@ -63,8 +78,17 @@ Deno.serve(async (req) => {
   // Jeton : secret CRON_TOKEN, sinon jeton généré en base (settings.cron_token, lu aussi par pg_cron).
   const expected = optionalEnv("CRON_TOKEN") ?? String(await setting("cron_token", ""));
   if (!token || expected.length < 32 || !safeEqual(token, expected)) return json({ error: "Non autorisé" }, 401);
-  const { action } = await req.json().catch(() => ({ action: "tick" }));
+  const { action, id } = await req.json().catch(() => ({ action: "tick" }));
   try {
+    // Relu sur demande du webhook AfriPay (qui ne fait que vérifier la signature).
+    if (action === "afripay" && typeof id === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(id)) {
+      const { data: local } = await db().from("payments").select("status").eq("id", id).eq("provider", "afripay").maybeSingle();
+      if (!local) return json({ ok: true, unknown: true });
+      const remote = await afripay.get(id);
+      if (remote.status === "SUCCESS") return json({ ok: true, ...await processAfriPayPayment(remote) });
+      if (["FAILED", "CANCELLED", "REVERSED"].includes(remote.status)) await db().from("payments").update({ status: "cancelled" }).eq("id", id).eq("status", "pending");
+      return json({ ok: true, status: remote.status });
+    }
     if (action === "sync") {
       const reports = await syncCatalogs();
       const errors = reports.filter((r) => r.error);

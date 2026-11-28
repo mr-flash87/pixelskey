@@ -2,7 +2,7 @@
 import { db, setting, type BotUser, type Order, type Product } from "./db.ts";
 import { adminIds, optionalEnv } from "./env.ts";
 import { displayedStock } from "./catalog.ts";
-import { cancelPayment, checkoutWithBalance, checkoutWithFlashPay, createTopup, findOperator, loadPendingPayment, refreshPayment, submitPayer, UserError } from "./payments.ts";
+import { cancelPayment, checkoutWithBalance, checkoutWithFlashPay, createTopup, findOperator, loadPendingPayment, refreshPayment, submitPayer, switchToAfriPay, UserError } from "./payments.ts";
 import { normalizePayerPhone } from "./flashpay.ts";
 import { botUsername, esc, tg, type TgUpdate, type TgUser } from "./telegram.ts";
 import * as ui from "./ui.ts";
@@ -167,6 +167,19 @@ async function handleCallback(update: NonNullable<TgUpdate["callback_query"]>, u
         const op = findOperator(payment, b);
         await setState(user.telegram_id, "payer_phone", { payment_id: a, operator: b });
         await show(ui.askPayerPhoneScreen(op, a));
+        break;
+      }
+      case "intl": {
+        const { data: p } = await db().from("payments").select("status, telegram_id").eq("id", a).maybeSingle();
+        if (!p || p.telegram_id !== user.telegram_id) throw new UserError("Paiement introuvable.");
+        if (p.status !== "pending") throw new UserError(p.status === "paid" ? "✅ Ce paiement est déjà reçu." : "Ce paiement a expiré ou a été annulé. Recommencez depuis la boutique.");
+        await setState(user.telegram_id, null);
+        await show(ui.intlCountriesScreen(a));
+        break;
+      }
+      case "intlc": {
+        const { payment, title, country } = await switchToAfriPay(user.telegram_id, a, b);
+        await show(ui.afripayScreen(title, payment, country));
         break;
       }
       case "chk": {

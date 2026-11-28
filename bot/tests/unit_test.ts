@@ -133,3 +133,38 @@ Deno.test("utilitaires", () => {
   assertFalse(safeEqual("abc", "abd"));
   assertFalse(safeEqual("abc", "abcd"));
 });
+
+import { idempotencyKey, verifyAfriPaySignature } from "../supabase/functions/_shared/afripay.ts";
+import { afripayScreen, intlCountriesScreen } from "../supabase/functions/_shared/ui.ts";
+
+async function afriSign(secret: string, t: string, body: string) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${t}.${body}`)));
+  return Array.from(sig, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+Deno.test("signature AfriPay : valide acceptée, altérée/ancienne/absente refusée", async () => {
+  const body = '{"event_id":"evt_1","event_type":"payment.success","transaction_id":"afri_pay_1"}';
+  const v1 = await afriSign("whsec", "1731403800", body);
+  assert(await verifyAfriPaySignature(body, `t=1731403800,v1=${v1}`, "whsec", 1731403900));
+  assertFalse(await verifyAfriPaySignature(body + " ", `t=1731403800,v1=${v1}`, "whsec", 1731403900));
+  assertFalse(await verifyAfriPaySignature(body, `t=1731403800,v1=${v1}`, "autre", 1731403900));
+  assertFalse(await verifyAfriPaySignature(body, `t=1731403800,v1=${v1}`, "whsec", 1731403800 + 301));
+  assertFalse(await verifyAfriPaySignature(body, null, "whsec", 1731403900));
+  assertFalse(await verifyAfriPaySignature(body, "t=1731403800", "whsec", 1731403900));
+});
+
+Deno.test("clé d'idempotence AfriPay : caractères autorisés, 8 à 100", () => {
+  assertEquals(idempotencyKey("dp-PAY-AB12-CIV"), "dp-PAY-AB12-CIV");
+  assertEquals(idempotencyKey("a b"), "a-b-----");
+  assertEquals(idempotencyKey("x".repeat(150)).length, 100);
+});
+
+Deno.test("écrans AfriPay : pays et lien de paiement, callback_data ≤ 64 octets", () => {
+  const id = "afri_pay_8Kd2mQx7Lp0aZr4tYc1B";
+  const s = intlCountriesScreen(id);
+  for (const row of s.keyboard) for (const b of row) if (b.callback_data) assert(new TextEncoder().encode(b.callback_data).length <= 64);
+  const p = afripayScreen("Commande CMD-1 — Test", { id, status: "PENDING", amount: 2500, currency: "XOF", checkout_url: "https://afrishopp.online/checkout/x" }, { name: "Côte d'Ivoire", flag: "🇨🇮", currency: "XOF" });
+  assertStringIncludes(p.text, "2 500 F");
+  assertEquals(p.keyboard[0][0].url, "https://afrishopp.online/checkout/x");
+});

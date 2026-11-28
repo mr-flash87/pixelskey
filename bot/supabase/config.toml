@@ -12,3 +12,6 @@ verify_jwt = false
 
 [functions.group-post]
 verify_jwt = false
+
+[functions.afripay-webhook]
+verify_jwt = false

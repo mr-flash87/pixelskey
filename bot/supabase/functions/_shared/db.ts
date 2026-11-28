@@ -19,7 +19,7 @@ export interface Product {
 }
 export interface Order {
   id: string; ref: string; telegram_id: number; product_id: number; product_name: string; quantity: number;
-  unit_price: number; amount: number; pay_method: "flashpay" | "balance"; status: string; delivery_status: string;
+  unit_price: number; amount: number; pay_method: "flashpay" | "balance" | "afripay"; status: string; delivery_status: string;
   supplier_order_id: string | null; supplier_attempted_at: string | null; delivery_error: string | null;
   created_at: string; paid_at: string | null; delivered_at: string | null;
 }

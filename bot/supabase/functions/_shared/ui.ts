@@ -1,6 +1,7 @@
 // Textes et claviers du bot (HTML Telegram). Aucune logique métier ici.
 import type { Order, Product } from "./db.ts";
 import type { FlashPayOperator, FlashPayPayment } from "./flashpay.ts";
+import { AFRIPAY_COUNTRIES, afripayEnabled, type AfriPayPayment } from "./afripay.ts";
 import { esc, fcfa, type Keyboard } from "./telegram.ts";
 import { optionalEnv } from "./env.ts";
 
@@ -119,7 +120,45 @@ export function paymentScreen(title: string, payment: FlashPayPayment) {
     "⏱️ Ce paiement expire dans <b>15 minutes</b>.",
   ];
   const keyboard: Keyboard = (payment.operators ?? []).map((op) => [{ text: `${OP_EMOJI[op.code] ?? "📱"} ${op.name}`, callback_data: `op:${payment.id}:${op.code}` }]);
+  if (afripayEnabled()) keyboard.push([{ text: "🌍 Je paie depuis un autre pays", callback_data: `intl:${payment.id}` }]);
   keyboard.push(...paymentFooter(payment.id));
+  return { text: lines.join("\n"), keyboard };
+}
+
+/** Paiement international (AfriPay) : choix du pays du compte Mobile Money. */
+export function intlCountriesScreen(paymentId: string) {
+  const keyboard: Keyboard = [];
+  for (let i = 0; i < AFRIPAY_COUNTRIES.length; i += 2) {
+    keyboard.push(AFRIPAY_COUNTRIES.slice(i, i + 2).map((c) => ({ text: `${c.flag} ${c.name}`, callback_data: `intlc:${paymentId}:${c.code}` })));
+  }
+  keyboard.push(...paymentFooter(paymentId));
+  return {
+    text: `🌍 <b>PAIEMENT DEPUIS UN AUTRE PAYS</b>\n${LINE}\nChoisissez le <b>pays de votre compte Mobile Money</b> 👇\n\n`
+      + "Orange Money, MTN, Moov, Wave, Free… selon le pays.\n<i>Au Burkina, utilisez Orange Money, Moov Money ou Wave sur l'écran précédent.</i>",
+    keyboard,
+  };
+}
+
+/** Paiement international : lien vers la page de paiement AfriPay. */
+export function afripayScreen(title: string, payment: AfriPayPayment, country: { name: string; flag: string; currency: string }) {
+  const lines = [
+    `${country.flag} <b>PAIEMENT — ${esc(country.name.toUpperCase())}</b>`,
+    LINE,
+    `🧾 ${esc(title)}`,
+    `💵 Montant : <b>${fcfa(payment.amount)}</b>${country.currency === "XAF" ? " (FCFA CEMAC, même valeur)" : ""}`,
+    LINE,
+    "<b>Comment payer :</b>",
+    "1️⃣ Touchez <b>💳 Payer maintenant</b>",
+    "2️⃣ Choisissez votre opérateur et saisissez votre numéro",
+    "3️⃣ Validez sur votre téléphone en suivant les consignes affichées",
+    "🔐 Votre code secret ne se saisit <b>jamais</b> sur la page : seulement sur votre téléphone.",
+    LINE,
+    "✅ Dès que votre paiement est confirmé, vos accès arrivent automatiquement ici.",
+    "⏱️ Ce lien expire dans <b>60 minutes</b>.",
+  ];
+  const keyboard: Keyboard = [];
+  if (payment.checkout_url?.startsWith("https://")) keyboard.push([{ text: "💳 Payer maintenant", url: payment.checkout_url }]);
+  keyboard.push([{ text: "🌍 Changer de pays", callback_data: `intl:${payment.id}` }], ...paymentFooter(payment.id));
   return { text: lines.join("\n"), keyboard };
 }
 
