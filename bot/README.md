@@ -87,6 +87,8 @@ supabase db push
 | `DIGITRUST_API_URL`, `DIGITRUST_API_KEY` | accès Digitrust (optionnel : `DIGITRUST_AUTH_HEADER`) |
 | `SUPPLIER_EMAIL` | adresse e-mail exigée par Digitrust pour chaque achat (la vôtre) |
 | `PRIMESTORE_API_KEY` | accès Prime Labs |
+| `AFRIPAY_SECRET_KEY` | optionnel : paiements depuis d'autres pays (`afri_test_sk_…` puis `afri_live_sk_…`) |
+| `AFRIPAY_WEBHOOK_SECRET` | secret de signature des webhooks AfriPay |
 | `SHOP_NAME`, `SUPPORT_USERNAME` | optionnels : nom affiché, compte support (bouton 💬) |
 
 `SUPABASE_URL` et `SUPABASE_SERVICE_ROLE_KEY` sont fournis automatiquement par Supabase.
@@ -132,6 +134,18 @@ Pour lancer une action à la main (SQL Editor) : `select public.bot_cron_call('s
 5. Testez avec un petit montant payé depuis votre propre numéro (ou demandez à FlashPay de simuler le SMS).
 
 Les noms, descriptions, catégories et la visibilité que vous modifiez ne sont jamais écrasés par la synchronisation. Le prix suit les marges, sauf s'il a été fixé avec `/prix`.
+
+## Paiements depuis d'autres pays (AfriPay)
+
+Avec `AFRIPAY_SECRET_KEY`, l'écran de paiement affiche « 🌍 Je paie depuis un autre pays » : Côte d'Ivoire,
+Sénégal, Mali, Togo, Bénin (XOF) et Cameroun, Congo, Gabon (XAF, parité 1:1). La commande est conservée,
+le paiement FlashPay est fermé et le client paie sur la page AfriPay (Mobile Money du pays choisi).
+
+- Webhook à déclarer dans l'application AfriPay : `https://VOTRE_PROJET.supabase.co/functions/v1/afripay-webhook`
+  (signature `AfriPay-Signature` vérifiée, puis paiement relu par `bot-cron` via `GET /payments/{id}`).
+- Filet de sécurité : `bot-tick` relit aussi les paiements AfriPay des 3 dernières heures (même fermés côté bot,
+  puisqu'AfriPay n'a pas d'annulation par API).
+- Mode test : un numéro finissant par `0002` échoue, `0003` reste en traitement, les autres réussissent.
 
 ## Groupe officiel (adhésion obligatoire et annonces)
 
