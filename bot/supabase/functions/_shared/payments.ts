@@ -221,7 +221,6 @@ export async function switchToAfriPay(telegramId: number, paymentId: string, cou
   const { data: p } = await db().from("payments").select("*").eq("id", paymentId).maybeSingle();
   if (!p || p.telegram_id !== telegramId) throw new UserError("Paiement introuvable.");
   if (p.status !== "pending") throw new UserError(p.status === "paid" ? "✅ Ce paiement est déjà reçu." : "Ce paiement a expiré ou a été annulé. Recommencez depuis la boutique.");
-  if (await closePayment(paymentId)) throw new UserError("✅ Ce paiement est déjà reçu.");
 
   let title = "Recharge de solde", reference = `RECH-${telegramId}-${Date.now().toString(36).toUpperCase()}`;
   if (p.order_id) {
@@ -249,6 +248,11 @@ export async function switchToAfriPay(telegramId: number, paymentId: string, cou
     status: "pending", checkout_url: payment.checkout_url, expires_at: payment.checkout_expires_at ?? null,
   }, { onConflict: "id", ignoreDuplicates: true });
   if (error) throw new UserError("Enregistrement du paiement impossible. Réessayez.");
+  // L'ancien paiement n'est fermé qu'une fois le lien AfriPay prêt : si AfriPay refuse, le client garde son paiement en cours.
+  if (await closePayment(paymentId)) {
+    await db().from("payments").update({ status: "cancelled" }).eq("id", payment.id).eq("status", "pending");
+    throw new UserError("✅ Ce paiement est déjà reçu.");
+  }
   return { payment, title, country };
 }
 
